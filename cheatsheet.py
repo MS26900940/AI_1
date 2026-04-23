@@ -3511,4 +3511,252 @@ def main():
 if __name__ == "__main__":
     main()
 
+#solution.py
+
+import pandas as pd
+import numpy as np
+from sklearn.preprocessing import MinMaxScaler
+import matplotlib.pyplot as plt
+import seaborn as sns
+import secrets
+import logging
+import pytest
+import os
+
+# Configure logging
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
+class Record:
+    """Represents a daily crop record with safeguards against invalid values."""
+    def __init__(self, date, moisture, temperature, fertilizer, yield_amt):
+        # Requirement: Raise ValueError if moisture or temp missing or invalid
+        if pd.isna(moisture) or pd.isna(temperature) or moisture < 0 or temperature < -50 or temperature > 60:
+            raise ValueError(f"Invalid or missing moisture/temperature values: Moisture={moisture}, Temp={temperature}")
+        
+        self.date = date
+        self.moisture = moisture
+        self.temperature = temperature
+        self.fertilizer = fertilizer
+        self.yield_amt = yield_amt
+
+class Crop:
+    """Represents a crop type in a farm, holding multiple daily records."""
+    def __init__(self, crop_type):
+        self.crop_type = crop_type
+        self.records = []
+
+    def add_record(self, record):
+        self.records.append(record)
+
+class Farm:
+    """Represents a Farm containing multiple crops and unique access key."""
+    def __init__(self, farm_id, location):
+        self.farm_id = farm_id
+        self.location = location
+        self.crops = {}
+        # Secure digital key per farm
+        self.access_key = secrets.token_urlsafe(16)
+    
+    def add_crop_record(self, crop_type, record):
+        if crop_type not in self.crops:
+            self.crops[crop_type] = Crop(crop_type)
+        self.crops[crop_type].add_record(record)
+        
+        # Track important events
+        logger.info(f"Record added to Farm {self.farm_id} for Crop {crop_type} on {record.date}")
+        
+        # Detect stress condition
+        if record.temperature > 35 or record.moisture < 20:
+            logger.warning(f"Stress condition detected for Farm {self.farm_id} on {record.date}")
+            
+    def average_moisture(self):
+        """Calculates average moisture for the farm across all crops/records."""
+        moistures = [rec.moisture for crop in self.crops.values() for rec in crop.records if not pd.isna(rec.moisture)]
+        if not moistures:
+            return 0.0
+        return sum(moistures) / len(moistures)
+
+class SmartAgriPlatform:
+    """Main system class handling data loading, analysis, and reporting."""
+    def __init__(self):
+        self.farms = {}
+        self.data = pd.DataFrame()
+
+    def load_and_clean_data(self, filepath):
+        # 1. Load data
+        try:
+            self.data = pd.read_csv(filepath)
+            logger.info(f"Successfully loaded data from {filepath}")
+        except FileNotFoundError:
+            logger.error(f"File not found: {filepath}. Starting with an empty dataset.")
+            self.data = pd.DataFrame()
+            return False
+        except Exception as e:
+            logger.error(f"Error loading data: {e}")
+            return False
+
+        # 2. Handle missing fertilizer data by filling with median
+        if 'Fertilizer_usage' in self.data.columns:
+            median_fert = self.data['Fertilizer_usage'].median()
+            self.data['Fertilizer_usage'] = self.data['Fertilizer_usage'].fillna(median_fert)
+            
+        # Drop rows where moisture or temperature is totally missing to avoid cascading issues
+        self.data = self.data.dropna(subset=['Soil_moisture', 'Temperature'])
+        
+        # 3. Create stress flag and efficiency columns (Insights and Analysis)
+        # Stress flag: temp > 35 or moisture < 20
+        self.data['stress_flag'] = (self.data['Temperature'] > 35) | (self.data['Soil_moisture'] < 20)
+        
+        # Fertilizer efficiency: Yield per unit fertilizer
+        self.data['Fertilizer_efficiency'] = np.where(
+            self.data['Fertilizer_usage'] > 0, 
+            self.data['Crop_yield'] / self.data['Fertilizer_usage'], 
+            np.nan
+        )
+        return True
+
+    def populate_farms(self):
+        """Populates the OOP Farm models from the loaded dataframe."""
+        if self.data.empty: return
+        
+        # For performance in this assignment, we might not want to log every single 
+        # of the 100k+ records. But to fulfill requirements, we do it.
+        # However, to avoid spam, we'll limit the logs in terminal.
+        for _, row in self.data.iterrows():
+            farm_id = row['FarmID']
+            if farm_id not in self.farms:
+                self.farms[farm_id] = Farm(farm_id, row['Location'])
+            
+            try:
+                rec = Record(
+                    date=row['Date'],
+                    moisture=row['Soil_moisture'],
+                    temperature=row['Temperature'],
+                    fertilizer=row['Fertilizer_usage'],
+                    yield_amt=row['Crop_yield']
+                )
+                self.farms[farm_id].add_crop_record(row['Crop_type'], rec)
+            except ValueError as e:
+                pass # Safeguard: Skip invalid records
+
+    def scale_data(self):
+        """Rescale for fair comparison using MinMaxScaler()"""
+        if self.data.empty: return
+        
+        scaler = MinMaxScaler()
+        cols_to_scale = ['Soil_moisture', 'Temperature', 'Fertilizer_usage', 'Crop_yield']
+        existing = [c for c in cols_to_scale if c in self.data.columns]
+        
+        if existing:
+            self.data[existing] = scaler.fit_transform(self.data[existing])
+
+    def perform_analysis(self):
+        """Provides analytical summaries based on the assignment requirements."""
+        if self.data.empty: return
+        
+        print("\n--- Insights & Analysis ---")
+        
+        # 1. Summary Statistics: Average soil moisture & temperature by farm
+        summary = self.data.groupby('FarmID')[['Soil_moisture', 'Temperature']].mean()
+        print("\nAverage Scaled Soil Moisture & Temperature by Farm:")
+        print(summary)
+        
+        # 2. Efficiency & Security: Compact Extraction
+        # Extract all dates where stress_flag == True using comprehension
+        dates = self.data['Date'].tolist()
+        flags = self.data['stress_flag'].tolist()
+        stress_dates = list(set([d for d, f in zip(dates, flags) if f]))
+        print(f"\nExtracted Dates with Stress Conditions (sample): {stress_dates[:5]}")
+        
+        # Create a dictionary {farm_id: avg_yield} using comprehension
+        yield_series = self.data.groupby('FarmID')['Crop_yield'].mean()
+        avg_yield_dict = {f_id: y_val for f_id, y_val in yield_series.items()}
+        print(f"\nAverage Yield per Farm Dictionary (Comprehension):")
+        for k, v in list(avg_yield_dict.items())[:5]:
+            print(f"  {k}: {v:.4f}")
+            
+        print("\nGenerated Secure Farm Keys:")
+        for k, v in list(self.farms.items())[:5]:
+            print(f"  {k}: {v.access_key}")
+
+    def generate_visual_reports(self):
+        """Generates visualizations for the analyzed data."""
+        if self.data.empty: return
+        
+        print("\n--- Generating Visual Reports ---")
+        self.data['Date'] = pd.to_datetime(self.data['Date'])
+        
+        # Ensure 'plots' directory exists
+        os.makedirs('plots', exist_ok=True)
+        
+        # 1. Trends in soil moisture and temperature over time
+        plt.figure(figsize=(12, 6))
+        sns.lineplot(data=self.data, x='Date', y='Soil_moisture', label='Soil Moisture')
+        sns.lineplot(data=self.data, x='Date', y='Temperature', label='Temperature')
+        plt.title('Trends in Soil Moisture and Temperature Over Time')
+        plt.xlabel('Date')
+        plt.ylabel('Scaled Value')
+        plt.legend()
+        plt.tight_layout()
+        plt.savefig('plots/time_series_trends.png')
+        plt.close()
+        
+        # 2. Fertilizer use across farms visually compared
+        plt.figure(figsize=(10, 6))
+        sns.barplot(data=self.data, x='FarmID', y='Fertilizer_usage', errorbar=None)
+        plt.title('Average Fertilizer Usage Across Farms')
+        plt.xlabel('Farm ID')
+        plt.ylabel('Scaled Fertilizer Usage')
+        plt.xticks(rotation=45)
+        plt.tight_layout()
+        plt.savefig('plots/fertilizer_comparison.png')
+        plt.close()
+        
+        # 3. Relationships among different factors (correlation heatmap)
+        plt.figure(figsize=(8, 6))
+        corr_cols = ['Soil_moisture', 'Temperature', 'Fertilizer_usage', 'Crop_yield', 'Fertilizer_efficiency']
+        valid_cols = [c for c in corr_cols if c in self.data.columns]
+        sns.heatmap(self.data[valid_cols].corr(), annot=True, cmap='coolwarm', fmt=".2f")
+        plt.title('Correlation Heatmap')
+        plt.tight_layout()
+        plt.savefig('plots/correlation_heatmap.png')
+        plt.close()
+        print("Visualizations successfully saved in 'plots' folder.")
+
+
+# --- Automated Tests (Pytest) ---
+def test_average_moisture():
+    """Automated check to verify the average moisture function works as expected."""
+    f = Farm("F_TEST", "Test Location")
+    f.add_crop_record("Rice", Record("2025-01-01", 30.0, 25.0, 2.0, 100.0))
+    f.add_crop_record("Rice", Record("2025-01-02", 40.0, 25.0, 2.0, 100.0))
+    f.add_crop_record("Corn", Record("2025-01-03", 20.0, 25.0, 2.0, 100.0))
+    
+    avg = f.average_moisture()
+    assert avg == 30.0, f"Expected 30.0, got {avg}"
+    
+    # Test ValueError for invalid record
+    with pytest.raises(ValueError):
+        Record("2025-01-04", np.nan, 25.0, 2.0, 100.0)
+
+
+if __name__ == "__main__":
+    # Temporarily set logging to WARNING to prevent massive console output during execution
+    logging.getLogger(__name__).setLevel(logging.WARNING)
+    
+    platform = SmartAgriPlatform()
+    file_path = '/Users/daakka/Downloads/PAI/CA_2 2025/farm_data_large.csv'
+    
+    if platform.load_and_clean_data(file_path):
+        platform.populate_farms()
+        platform.scale_data()
+        platform.perform_analysis()
+        platform.generate_visual_reports()
+    
+    # Reset logging level
+    logging.getLogger(__name__).setLevel(logging.INFO)
+    
+    print("\n--- Running Automated Tests (pytest) ---")
+    pytest.main(["-v", __file__])
 
